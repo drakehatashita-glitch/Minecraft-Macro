@@ -6,3 +6,9 @@ id = "MPmBXc7AaLxtXLPagWLm_"
 uri = "file://prestige-macro-mod.zip"
 type = "unspecified"
 title = "Prestige Macro — Fabric Mod Source (1.21.11)"
+
+[[outputs]]
+id = "ehsnRV9begQ0dDrIJt_Fk"
+uri = "file://prestige-macro-1.0.0.zip"
+type = "unspecified"
+title = "prestige-macro-1.0.0.jar (extract and drop into mods folder)"

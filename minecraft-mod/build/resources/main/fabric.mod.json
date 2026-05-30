@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "prestige_macro",
+  "version": "${version}",
+  "name": "Prestige Macro",
+  "description": "Keybind macro: sends /prestige, clicks the nether star, and closes the GUI automatically.",
+  "authors": [],
+  "contact": {},
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "com.prestigemacro.PrestigeMacroClient"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "fabric-api": "*",
+    "minecraft": "~1.21.11"
+  }
+}
