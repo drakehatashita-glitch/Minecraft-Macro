@@ -1,0 +1,8 @@
+uploads = []
+generated = []
+
+[[outputs]]
+id = "MPmBXc7AaLxtXLPagWLm_"
+uri = "file://prestige-macro-mod.zip"
+type = "unspecified"
+title = "Prestige Macro — Fabric Mod Source (1.21.11)"

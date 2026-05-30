@@ -1,21 +1,21 @@
 package com.prestigemacro;
 
+import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
-import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.gui.screen.ingame.HandledScreen;
-import net.minecraft.client.option.KeyBinding;
-import net.minecraft.client.util.InputUtil;
-import net.minecraft.component.DataComponentTypes;
-import net.minecraft.component.type.LoreComponent;
-import net.minecraft.item.ItemStack;
-import net.minecraft.item.Items;
-import net.minecraft.screen.ScreenHandler;
-import net.minecraft.screen.slot.Slot;
-import net.minecraft.screen.slot.SlotActionType;
-import net.minecraft.text.Text;
+import net.minecraft.client.KeyMapping;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.network.chat.Component;
+import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.ClickType;
+import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.component.ItemLore;
 import org.lwjgl.glfw.GLFW;
 
 import java.util.regex.Matcher;
@@ -24,27 +24,38 @@ import java.util.regex.Pattern;
 public class PrestigeMacroClient implements ClientModInitializer {
 
     // -----------------------------------------------------------------------
-    // Keybind
+    // Keybinds
+    //   P = one-shot manual prestige (runs once and stops)
+    //   O = toggle auto-prestige mode on/off
     // -----------------------------------------------------------------------
-    private static KeyBinding prestigeKey;
+    private static KeyMapping manualPrestigeKey;
+    private static KeyMapping autoPrestigeKey;
 
     // -----------------------------------------------------------------------
     // State machine
     // -----------------------------------------------------------------------
     private static final int STATE_IDLE         = 0; // doing nothing
-    private static final int STATE_COMMAND_SENT = 1; // sent /prestige, waiting
-    private static final int STATE_WAITING_GUI  = 2; // waiting for GUI to open
-    private static final int STATE_AUTO_MODE    = 3; // watching chat for next level-up
+    private static final int STATE_COMMAND_SENT = 1; // /prestige sent, waiting
+    private static final int STATE_WAITING_GUI  = 2; // watching for GUI to open
+    private static final int STATE_AUTO_MODE    = 3; // watching chat for level-up
 
     private static int state          = STATE_IDLE;
     private static int tickDelay      = 0;
     private static int timeoutCounter = 0;
 
-    // Ticks to wait after /prestige before looking for the GUI (0.25 s default).
-    // Raise this if the GUI opens slowly on your server.
+    /**
+     * Whether the current prestige cycle was started by auto mode.
+     * After clicking the nether star:
+     *   true  → go back to STATE_AUTO_MODE (keep watching for next level-up)
+     *   false → go back to STATE_IDLE      (manual one-shot, done)
+     */
+    private static boolean isAutoTriggered = false;
+
+    // Ticks to wait after /prestige before polling for the GUI (~0.25 s).
+    // Raise this if your server's GUI opens slowly.
     private static final int COMMAND_DELAY_TICKS = 5;
 
-    // If GUI never appears within this many ticks, give up and fall back to auto mode.
+    // Safety timeout: reset if GUI never appears within this many ticks (~5 s).
     private static final int TIMEOUT_TICKS = 100;
 
     // -----------------------------------------------------------------------
@@ -57,14 +68,13 @@ public class PrestigeMacroClient implements ClientModInitializer {
     // Regex patterns
     // -----------------------------------------------------------------------
     /**
-     * Matches "level 50", "Level: 50", "lvl 50", etc. inside nether-star lore.
-     * This covers the most common server plugin formats.
-     * If your server uses a different format, adjust this pattern.
+     * Matches "level 50", "Level: 50", "lvl 50", etc. in nether-star lore.
+     * Edit this if your server uses different phrasing.
      */
     private static final Pattern LORE_LEVEL_PATTERN =
             Pattern.compile("(?i)(?:level|lvl)[\\s:]*([0-9]+)");
 
-    /** Fallback: grab the first number in a lore line. */
+    /** Fallback: first number found anywhere in the lore. */
     private static final Pattern NUMBER_PATTERN =
             Pattern.compile("([0-9]+)");
 
@@ -73,9 +83,7 @@ public class PrestigeMacroClient implements ClientModInitializer {
      *   "You leveled up to level 50!"
      *   "You are now level 50"
      *   "Level Up! You reached level 50"
-     *   "[Level] 50"
-     *
-     * If your server uses a different format, adjust this pattern.
+     * Edit this if your server uses a different format.
      */
     private static final Pattern CHAT_LEVEL_PATTERN =
             Pattern.compile("(?i)(?:level(?:ed)?(?:\\s+up)?|lvl)[\\s:!\\]]*([0-9]+)");
@@ -85,10 +93,17 @@ public class PrestigeMacroClient implements ClientModInitializer {
     // -----------------------------------------------------------------------
     @Override
     public void onInitializeClient() {
-        prestigeKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+        manualPrestigeKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
                 "key.prestige_macro.prestige",
-                InputUtil.Type.KEYSYM,
+                InputConstants.Type.KEYSYM,
                 GLFW.GLFW_KEY_P,
+                "key.categories.prestige_macro"
+        ));
+
+        autoPrestigeKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+                "key.prestige_macro.auto_prestige",
+                InputConstants.Type.KEYSYM,
+                GLFW.GLFW_KEY_O,
                 "key.categories.prestige_macro"
         ));
 
@@ -99,15 +114,13 @@ public class PrestigeMacroClient implements ClientModInitializer {
     // -----------------------------------------------------------------------
     // Chat listener — fires on every incoming game message
     // -----------------------------------------------------------------------
-    private void onChatMessage(Text message, boolean overlay) {
+    private void onChatMessage(Component message, boolean overlay) {
         if (overlay) return; // ignore action bar text
-
-        // Only act in auto mode with a known required level
         if (state != STATE_AUTO_MODE || requiredLevel < 0) return;
 
         String text = message.getString();
-
         Matcher matcher = CHAT_LEVEL_PATTERN.matcher(text);
+
         while (matcher.find()) {
             int level;
             try {
@@ -117,11 +130,11 @@ public class PrestigeMacroClient implements ClientModInitializer {
             }
 
             if (level == requiredLevel) {
-                MinecraftClient client = MinecraftClient.getInstance();
+                Minecraft client = Minecraft.getInstance();
                 if (client.player != null) {
                     sendLocalMessage(client,
-                            "§a[Prestige Macro] §eLevel §b" + level
-                                    + "§e reached — auto-prestiging now!");
+                            "§a[Auto Prestige] §eLevel §b" + level + "§e reached — auto-prestiging!");
+                    isAutoTriggered = true;
                     triggerPrestige(client);
                 }
                 return;
@@ -132,25 +145,37 @@ public class PrestigeMacroClient implements ClientModInitializer {
     // -----------------------------------------------------------------------
     // Tick listener
     // -----------------------------------------------------------------------
-    private void onClientTick(MinecraftClient client) {
+    private void onClientTick(Minecraft client) {
 
-        // Handle keybind
-        if (prestigeKey.wasPressed()) {
-            if (state == STATE_AUTO_MODE) {
-                // Second press → cancel auto mode
-                state = STATE_IDLE;
-                requiredLevel = -1;
-                sendLocalMessage(client, "§c[Prestige Macro] Auto-prestige disabled.");
-                return;
-            }
-            if (state == STATE_IDLE && client.player != null && client.currentScreen == null) {
-                // First press → trigger prestige and enable auto mode
+        // ── Manual prestige key (P) ──────────────────────────────────────
+        if (manualPrestigeKey.consumeClick()) {
+            if (state == STATE_IDLE
+                    && client.player != null
+                    && client.screen == null) {
+                isAutoTriggered = false;
                 triggerPrestige(client);
+                sendLocalMessage(client, "§e[Prestige Macro] Manual prestige triggered.");
             }
-            return;
         }
 
-        // Wait for the server to open the GUI after we sent the command
+        // ── Auto prestige toggle key (O) ──────────────────────────────────
+        if (autoPrestigeKey.consumeClick()) {
+            if (state == STATE_AUTO_MODE) {
+                state = STATE_IDLE;
+                requiredLevel = -1;
+                isAutoTriggered = false;
+                sendLocalMessage(client, "§c[Auto Prestige] Auto-prestige disabled.");
+            } else if (state == STATE_IDLE
+                    && client.player != null
+                    && client.screen == null) {
+                isAutoTriggered = true;
+                sendLocalMessage(client,
+                        "§a[Auto Prestige] Enabled. Triggering initial prestige to read required level...");
+                triggerPrestige(client);
+            }
+        }
+
+        // ── Wait for GUI to open after the command ────────────────────────
         if (state == STATE_COMMAND_SENT) {
             if (tickDelay > 0) {
                 tickDelay--;
@@ -160,55 +185,58 @@ public class PrestigeMacroClient implements ClientModInitializer {
             return;
         }
 
-        // Poll every tick for the prestige GUI
+        // ── Poll for the prestige GUI ─────────────────────────────────────
         if (state == STATE_WAITING_GUI) {
             timeoutCounter++;
 
             if (timeoutCounter >= TIMEOUT_TICKS) {
-                // GUI never opened — still enter auto mode (required level stays as-is)
                 sendLocalMessage(client,
-                        "§c[Prestige Macro] GUI did not open in time. Auto mode still active.");
-                state = STATE_AUTO_MODE;
+                        "§c[Prestige Macro] GUI did not open. "
+                                + (isAutoTriggered ? "Still watching for level-up." : ""));
+                state = isAutoTriggered ? STATE_AUTO_MODE : STATE_IDLE;
                 return;
             }
 
-            if (client.currentScreen instanceof HandledScreen<?> handledScreen) {
-                ScreenHandler handler = handledScreen.getScreenHandler();
+            if (client.screen instanceof AbstractContainerScreen<?> containerScreen) {
+                AbstractContainerMenu menu = containerScreen.getMenu();
 
-                for (Slot slot : handler.slots) {
-                    if (!slot.hasStack() || !slot.getStack().isOf(Items.NETHER_STAR)) continue;
+                for (Slot slot : menu.slots) {
+                    if (!slot.hasItem() || !slot.getItem().is(Items.NETHER_STAR)) continue;
 
-                    // ── Read the required level from the nether star lore ──
-                    int levelFromLore = readRequiredLevelFromLore(slot.getStack());
-                    if (levelFromLore > 0) {
-                        requiredLevel = levelFromLore;
-                        sendLocalMessage(client,
-                                "§a[Prestige Macro] §eNext prestige at level §b"
-                                        + requiredLevel + "§e. Watching chat...");
-                    } else {
-                        sendLocalMessage(client,
-                                "§c[Prestige Macro] Could not read required level from lore. "
-                                        + "Auto mode active with previous level ("
-                                        + requiredLevel + ").");
+                    // Read required level from lore (only meaningful in auto mode)
+                    if (isAutoTriggered) {
+                        int levelFromLore = readRequiredLevelFromLore(slot.getItem());
+                        if (levelFromLore > 0) {
+                            requiredLevel = levelFromLore;
+                            sendLocalMessage(client,
+                                    "§a[Auto Prestige] §eNext prestige at level §b"
+                                            + requiredLevel + "§e. Watching...");
+                        } else {
+                            sendLocalMessage(client,
+                                    "§c[Auto Prestige] Could not read level from lore"
+                                            + (requiredLevel > 0
+                                            ? " — keeping previous: " + requiredLevel
+                                            : "") + ".");
+                        }
                     }
 
-                    // ── Click the nether star (left-click) ──
-                    client.interactionManager.clickSlot(
-                            handler.syncId,
-                            slot.id,
-                            0,
-                            SlotActionType.PICKUP,
+                    // Left-click the nether star slot
+                    client.gameMode.handleInventoryMouseClick(
+                            menu.containerId,
+                            slot.index,
+                            0,              // mouse button 0 = left click
+                            ClickType.PICKUP,
                             client.player
                     );
 
-                    // ── Close the GUI ──
+                    // Close the GUI
                     client.setScreen(null);
 
-                    // ── Enter auto mode, waiting for the next level-up ──
-                    state = STATE_AUTO_MODE;
+                    // Return to appropriate state
+                    state = isAutoTriggered ? STATE_AUTO_MODE : STATE_IDLE;
                     return;
                 }
-                // GUI is open but nether star not found yet — keep waiting
+                // GUI open but no nether star yet — keep waiting
             }
             // No GUI open yet — keep waiting until timeout
         }
@@ -218,56 +246,51 @@ public class PrestigeMacroClient implements ClientModInitializer {
     // Helpers
     // -----------------------------------------------------------------------
 
-    /** Send /prestige and start the GUI-wait sequence. */
-    private void triggerPrestige(MinecraftClient client) {
-        client.player.networkHandler.sendChatCommand("prestige");
+    private void triggerPrestige(Minecraft client) {
+        client.player.connection.sendCommand("prestige");
         state = STATE_COMMAND_SENT;
         tickDelay = COMMAND_DELAY_TICKS;
         timeoutCounter = 0;
     }
 
     /**
-     * Reads the nether star's lore component and extracts the required prestige level.
+     * Reads the nether star's lore and extracts the required prestige level.
      *
      * Priority:
-     *   1. First lore line containing "level"/"lvl" followed by a number.
+     *   1. First lore line containing "level"/"lvl" + a number.
      *   2. First number found anywhere in the lore (broad fallback).
      *
      * Returns -1 if nothing could be parsed.
      */
     private int readRequiredLevelFromLore(ItemStack stack) {
-        LoreComponent lore = stack.get(DataComponentTypes.LORE);
+        ItemLore lore = stack.get(DataComponents.LORE);
         if (lore == null || lore.lines().isEmpty()) return -1;
 
-        // Pass 1 — look for explicit "level N" phrase
-        for (Text line : lore.lines()) {
-            String text = line.getString();
-            Matcher matcher = LORE_LEVEL_PATTERN.matcher(text);
-            if (matcher.find()) {
-                try {
-                    return Integer.parseInt(matcher.group(1));
-                } catch (NumberFormatException ignored) {}
+        // Pass 1 — explicit "level N" phrase
+        for (Component line : lore.lines()) {
+            Matcher m = LORE_LEVEL_PATTERN.matcher(line.getString());
+            if (m.find()) {
+                try { return Integer.parseInt(m.group(1)); }
+                catch (NumberFormatException ignored) {}
             }
         }
 
-        // Pass 2 — grab first number in any lore line
-        for (Text line : lore.lines()) {
-            String text = line.getString();
-            Matcher matcher = NUMBER_PATTERN.matcher(text);
-            if (matcher.find()) {
-                try {
-                    return Integer.parseInt(matcher.group(1));
-                } catch (NumberFormatException ignored) {}
+        // Pass 2 — first number in any lore line
+        for (Component line : lore.lines()) {
+            Matcher m = NUMBER_PATTERN.matcher(line.getString());
+            if (m.find()) {
+                try { return Integer.parseInt(m.group(1)); }
+                catch (NumberFormatException ignored) {}
             }
         }
 
         return -1;
     }
 
-    /** Show a message in the local chat (not sent to the server). */
-    private void sendLocalMessage(MinecraftClient client, String message) {
+    /** Show a message in the local chat only (not sent to the server). */
+    private void sendLocalMessage(Minecraft client, String message) {
         if (client.player != null) {
-            client.player.sendMessage(Text.literal(message), false);
+            client.player.displayClientMessage(Component.literal(message), false);
         }
     }
 }
